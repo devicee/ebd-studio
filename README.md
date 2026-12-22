@@ -14,9 +14,6 @@ web server or runtime installation required.
 | Timestamps for CSV names | chrono 0.4 |
 | Native Save dialog | rfd 0.18 (macOS NSSavePanel; Linux XDG desktop portal via default features) |
 
-> This repository is deliberately only the **native Rust desktop app**. The earlier Python + React
-> web/CLI version is a separate project and its code, data and build artifacts are not included here.
-
 ![Native app during a simulated discharge with Keep full history checked](docs/native-running.png)
 
 With **Keep full history** unchecked the plots slide to follow only the newest 100 recorded points;
