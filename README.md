@@ -1,5 +1,15 @@
 # EBD-USB Studio — Native (Rust single executable)
 
+## Download for Mac
+
+**[Download the latest release](https://github.com/devicee/ebd-studio/releases/latest)** (Apple Silicon, M1 or newer; no Rust needed).
+
+Unzip it, move **EBD-USB Studio** to Applications and open it. The app is not signed with an Apple
+developer account, so macOS blocks it the first time: if you trust it, go to **System Settings →
+Privacy & Security** and click **Open Anyway**. On Intel Macs or Linux, build it from source (below).
+
+## About
+
 A self-contained desktop rewrite of EBD-USB Studio in **Rust + egui/egui_plot**. One executable owns
 the serial port, runs the load state machine and draws the live dashboard — no Python, Node, browser,
 web server or runtime installation required.
@@ -21,7 +31,7 @@ CSV export still contains the whole run:
 
 ![Native app showing only the newest 100 points](docs/native-window.png)
 
-## Run
+## Build and run from source
 
 Build from the repository root, then run the single executable:
 
