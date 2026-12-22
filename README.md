@@ -61,7 +61,9 @@ cargo build --release
 - On `error` (no data, or off not confirmed) the app sends a best-effort failsafe: `UPDATE` with 1 mA
   and a 21 V cutoff, which should make the load trip its own cutoff. The protocol has no absolute "off"
   command, and nothing can be sent if the USB link is dead, so **the load may still be on after an
-  error**: disconnect the source under test. The failsafe is tested against a simulated load only.
+  error**: disconnect the source under test. On a real EBD-USB+, raising the
+  cutoff to 21 V while running does switch the load off; the full error path is tested against a
+  simulated load only.
   Reset returns to disconnected.
 - Live cards: voltage (V), current (A), power (W). Run summary: charge (mAh), energy (Wh), elapsed
   time, load state, D+/D− data-line voltages.
