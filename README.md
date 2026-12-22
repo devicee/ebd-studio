@@ -53,10 +53,16 @@ cargo build --release
   10 ms inter-byte pacing, raw-XOR checksum.
 - Same single-owner serial worker model: `disconnected → connecting → ready → starting → running →
   stopping → ready`, plus `error`; `CONNECT`, `START` retries (2 s, max 5), `UPDATE` until echoed,
-  `TOGGLE` every 2 s until a reading confirms off (15 s timeout), `DISCONNECT`.
+  `TOGGLE` (resent only when a fresh reading shows the load is still on, until a reading confirms
+  off; 15 s timeout), `DISCONNECT`.
 - Safe shutdown: if the load is running when you press Disconnect or close the window, the app keeps
-  retrying the off command and waits for confirmation before exiting. On `error`, Reset returns to
-  disconnected.
+  retrying the off command and waits for confirmation before exiting. A load that is already on when
+  you connect is treated as a running load, so Stop and Disconnect work on it too.
+- On `error` (no data, or off not confirmed) the app sends a best-effort failsafe: `UPDATE` with 1 mA
+  and a 21 V cutoff, which should make the load trip its own cutoff. The protocol has no absolute "off"
+  command, and nothing can be sent if the USB link is dead, so **the load may still be on after an
+  error**: disconnect the source under test. The failsafe is tested against a simulated load only.
+  Reset returns to disconnected.
 - Live cards: voltage (V), current (A), power (W). Run summary: charge (mAh), energy (Wh), elapsed
   time, load state, D+/D− data-line voltages.
 - Two stacked live plots sharing one time axis: voltage (amber) and current (cyan), auto-scaling
@@ -92,7 +98,7 @@ Requirements: Rust stable via [rustup](https://rustup.rs) and the Xcode command-
 repository root:
 
 ```bash
-cargo test                 # 22 tests: 6 protocol, 9 UI helper/CSV/layout/port-list/cursor tests, 7 session state-machine tests
+cargo test                 # 29 tests: 6 protocol, 9 UI helper/CSV/layout/port-list/cursor tests, 14 session state-machine tests
 cargo build --release      # -> target/release/ebd-studio
 ./target/release/ebd-studio
 ```

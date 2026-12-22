@@ -19,10 +19,11 @@ pub const AUTO_OFF_NOTICE: &str =
     "Load switched itself off (cutoff voltage reached, or it's the button).";
 pub const STOPPED_NOTICE: &str = "Load switched off.";
 pub const NO_DATA_MESSAGE: &str =
-    "No data from the load. Check the port, or re-plug it (it can hang).";
+    "No data from the load. It may still be on: disconnect the source under test, then re-plug the load (it can hang).";
 pub const WONT_START_MESSAGE: &str =
     "The load won't switch on. Is VBUS above the cutoff voltage?";
-pub const STOP_FAILED_MESSAGE: &str = "Could not confirm the load is off. Check the device.";
+pub const STOP_FAILED_MESSAGE: &str = "Could not confirm the load is off. Disconnect the source under test.";
+pub const ALREADY_ON_NOTICE: &str = "The load is already on. Press Stop load to switch it off.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -445,6 +446,20 @@ fn since(write: Option<Instant>, now: Instant) -> f64 {
 }
 
 // --------------------------------------------------------------------------- worker
+/// The protocol has no absolute "off", only TOGGLE, which could switch an idle load on. When the
+/// load's state is unknown, send the lowest current and highest cutoff instead: that makes the
+/// load trip its own cutoff, and is harmless to repeat or to send while it is already off.
+/// Sent twice because the link is known to drop bytes. Best effort: the port may be gone.
+fn send_failsafe(transport: &mut dyn Transport) {
+    for _ in 0..2 {
+        let _ = transport.send(&command(UPDATE, 0.001, 21.0));
+    }
+}
+
+fn device_error(e: DeviceError) -> String {
+    format!("Device error: {e}. The load may still be on: disconnect the source under test.")
+}
+
 fn worker_main(core: Arc<Mutex<Core>>, events: Sender<Event>, commands: Receiver<WorkerCmd>, cfg: SessionConfig) {
     loop {
         let Ok(cmd) = commands.recv() else { return };
@@ -469,16 +484,7 @@ fn worker_main(core: Arc<Mutex<Core>>, events: Sender<Event>, commands: Receiver
                 continue;
             }
         };
-        if let Err(e) = transport.send(&command(CONNECT, 0.0, 0.0)) {
-            set_error(&core, &events, e.to_string());
-            transport.close();
-            continue;
-        }
-        connected_loop(&core, &events, &cfg, transport.as_mut());
-        let state = core.lock().unwrap().status.state;
-        if state == SessionState::Error {
-            let _ = transport.send(&command(DISCONNECT, 0.0, 0.0));
-        }
+        run_connection(&core, &events, &cfg, transport.as_mut());
         transport.close();
         let wants_shutdown = {
             let mut core = core.lock().unwrap();
@@ -493,6 +499,18 @@ fn worker_main(core: Arc<Mutex<Core>>, events: Sender<Event>, commands: Receiver
     }
 }
 
+fn run_connection(core: &Arc<Mutex<Core>>, events: &Sender<Event>, cfg: &SessionConfig, transport: &mut dyn Transport) {
+    if let Err(e) = transport.send(&command(CONNECT, 0.0, 0.0)) {
+        set_error(core, events, e.to_string());
+        return;
+    }
+    connected_loop(core, events, cfg, transport);
+    if core.lock().unwrap().status.state == SessionState::Error {
+        send_failsafe(transport);
+        let _ = transport.send(&command(DISCONNECT, 0.0, 0.0));
+    }
+}
+
 fn connected_loop(core: &Arc<Mutex<Core>>, events: &Sender<Event>, cfg: &SessionConfig, transport: &mut dyn Transport) {
     let mut last = Instant::now();
     let mut t0 = last;
@@ -502,7 +520,9 @@ fn connected_loop(core: &Arc<Mutex<Core>>, events: &Sender<Event>, cfg: &Session
     let mut misses = 0u32;
     let mut last_probe: Option<Instant> = None;
     let mut seen_on = false;
-    let mut last_on = false;
+    let mut last_on: Option<bool> = None; // None until the first valid frame
+    let mut last_start: Option<Instant> = None;
+    let mut last_toggle: Option<Instant> = None;
     let mut last_limits: Option<(i64, i64)> = None;
     let mut local_rid = core.lock().unwrap().status.run_id;
 
@@ -526,6 +546,9 @@ fn connected_loop(core: &Arc<Mutex<Core>>, events: &Sender<Event>, cfg: &Session
             return;
         }
         if state == SessionState::Disconnecting {
+            if last_on != Some(false) {
+                send_failsafe(transport);
+            }
             if let Err(e) = transport.send(&command(DISCONNECT, 0.0, 0.0)) {
                 set_error(core, events, format!("Could not send DISCONNECT: {e}"));
                 return;
@@ -546,30 +569,36 @@ fn connected_loop(core: &Arc<Mutex<Core>>, events: &Sender<Event>, cfg: &Session
                 let Some((a, v)) = target else { return Err(WONT_START_MESSAGE.to_string()) };
                 transport
                     .send(&command(START, a as f64 / 1000.0, v as f64 / 100.0))
-                    .map_err(|e| format!("Device error: {e}"))?;
+                    .map_err(device_error)?;
+                last_start = Some(Instant::now());
+                last_toggle = None;
                 let mut c = core.lock().unwrap();
-                c.last_write = Some(Instant::now());
+                c.last_write = last_start;
                 c.start_attempts += 1;
             } else if state == SessionState::Running
-                && last_on
+                && last_on == Some(true)
                 && last_limits.is_some_and(|l| Some(l) != target)
                 && since(last_write, now) > cfg.resend_after.as_secs_f64()
             {
                 if let Some((a, v)) = target {
                     transport
                         .send(&command(UPDATE, a as f64 / 1000.0, v as f64 / 100.0))
-                        .map_err(|e| format!("Device error: {e}"))?;
+                        .map_err(device_error)?;
                     let mut c = core.lock().unwrap();
                     c.last_write = Some(Instant::now());
                 }
-            } else if state == SessionState::Stopping && since(last_write, now) > cfg.resend_after.as_secs_f64() {
+            } else if state == SessionState::Stopping
+                && last_on == Some(true)
+                && since(last_toggle, last) > cfg.resend_after.as_secs_f64()
+            {
+                // Only toggle on evidence: the newest valid frame (received at `last`) says the
+                // load is on, and it is too recent to predate the previous toggle.
                 transport
                     .send(&command(TOGGLE, 0.0, 0.0))
-                    .map_err(|e| format!("Device error: {e}"))?;
-                let mut c = core.lock().unwrap();
-                c.last_write = Some(Instant::now());
+                    .map_err(device_error)?;
+                last_toggle = Some(Instant::now());
             }
-            transport.read_frame().map(Some).map_err(|e| format!("Device error: {e}"))
+            transport.read_frame().map(Some).map_err(device_error)
         })();
         let chunk = match io_result {
             Ok(Some(chunk)) => chunk,
@@ -588,7 +617,7 @@ fn connected_loop(core: &Arc<Mutex<Core>>, events: &Sender<Event>, cfg: &Session
             }
             if since(last_probe, Instant::now()) > cfg.resend_after.as_secs_f64() {
                 if let Err(e) = transport.send(&command(CONNECT, 0.0, 0.0)) {
-                    set_error(core, events, format!("Device error: {e}"));
+                    set_error(core, events, device_error(e));
                     return;
                 }
                 last_probe = Some(Instant::now());
@@ -605,6 +634,17 @@ fn connected_loop(core: &Arc<Mutex<Core>>, events: &Sender<Event>, cfg: &Session
         let watts = frame.volts * frame.amps;
 
         let mut c = core.lock().unwrap();
+        if frame.on && matches!(c.status.state, SessionState::Connecting | SessionState::Ready) {
+            // On without us starting it: adopt it as a run so Stop and Disconnect switch it off.
+            c.status.run_id += 1;
+            c.status.state = SessionState::Running;
+            c.status.target = None;
+            c.status.error = None;
+            c.status.notice = Some(ALREADY_ON_NOTICE.into());
+            c.target_counts = None;
+            last_toggle = None;
+            emit_status(&c, events);
+        }
         let rid = c.status.run_id;
         if rid != local_rid {
             local_rid = rid;
@@ -645,7 +685,7 @@ fn connected_loop(core: &Arc<Mutex<Core>>, events: &Sender<Event>, cfg: &Session
                 seen_on = true;
             }
         }
-        last_on = frame.on;
+        last_on = Some(frame.on);
         last_limits = frame.limits;
 
         match state {
@@ -667,7 +707,9 @@ fn connected_loop(core: &Arc<Mutex<Core>>, events: &Sender<Event>, cfg: &Session
                 }
             }
             SessionState::Stopping => {
-                if !frame.on {
+                // An off frame just after START or TOGGLE may predate that command.
+                let settled = since(last_start.max(last_toggle), now) > cfg.resend_after.as_secs_f64() / 2.0;
+                if !frame.on && settled {
                     if c.disconnect_after || c.wants_shutdown {
                         if c.status.state == SessionState::Stopping {
                             c.status.state = SessionState::Disconnecting;
@@ -696,5 +738,204 @@ fn connected_loop(core: &Arc<Mutex<Core>>, events: &Sender<Event>, cfg: &Session
             recorded,
         };
         let _ = events.send(Event::Reading(reading));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{decode_command, encode_measurement};
+
+    /// A load that misbehaves on request. Clones share state, so tests can inspect it live.
+    #[derive(Default)]
+    struct Device {
+        on: bool,
+        amps: f64,
+        cutoff: f64,
+        silent: bool,
+        ignore_toggles: u32,
+        corrupt_after_toggle: u32,
+        corrupt: u32,
+        stale_off_after_start: u32,
+        stale_off: u32,
+        toggles: u32,
+        disconnected_while_on: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeLoad(Arc<Mutex<Device>>);
+
+    impl Transport for FakeLoad {
+        fn send(&mut self, frame: &[u8]) -> Result<(), DeviceError> {
+            let cmd = decode_command(frame).expect("valid command");
+            let mut d = self.0.lock().unwrap();
+            match cmd.kind {
+                START => {
+                    d.on = true;
+                    d.stale_off = d.stale_off_after_start;
+                }
+                TOGGLE => {
+                    d.toggles += 1;
+                    d.corrupt = d.corrupt_after_toggle;
+                    if d.ignore_toggles > 0 {
+                        d.ignore_toggles -= 1;
+                    } else {
+                        d.on = !d.on;
+                    }
+                }
+                DISCONNECT => d.disconnected_while_on |= d.on,
+                _ => {}
+            }
+            if matches!(cmd.kind, START | UPDATE) {
+                (d.amps, d.cutoff) = (cmd.amps, cmd.cutoff);
+            }
+            if d.cutoff > 5.0 {
+                d.on = false; // the fake source is a 5 V supply
+            }
+            Ok(())
+        }
+
+        fn read_frame(&mut self) -> Result<Vec<u8>, DeviceError> {
+            thread::sleep(Duration::from_millis(10));
+            let mut d = self.0.lock().unwrap();
+            if d.silent {
+                return Ok(Vec::new());
+            }
+            let mut on = d.on;
+            if d.stale_off > 0 {
+                d.stale_off -= 1;
+                on = false;
+            }
+            let limits = ((d.amps * 1000.0).round() as u32, (d.cutoff * 100.0).round() as u32);
+            let kind = if on { 0x0A } else { 0x00 };
+            let mut f = encode_measurement(kind, if on { d.amps } else { 0.0 }, 5.0, 2.0, 2.0, limits).to_vec();
+            if d.corrupt > 0 {
+                d.corrupt -= 1;
+                f[17] ^= 1;
+            }
+            Ok(f)
+        }
+
+        fn close(&mut self) {}
+    }
+
+    struct Rig {
+        load: FakeLoad,
+        session: LoadSession,
+        _events: Receiver<Event>,
+    }
+
+    /// Drives the real state machine over a fake load instead of a serial port.
+    fn rig(device: Device) -> Rig {
+        let cfg = SessionConfig {
+            resend_after: Duration::from_millis(60),
+            stop_timeout: Duration::from_millis(1500),
+            ..SessionConfig::default()
+        };
+        let load = FakeLoad(Arc::new(Mutex::new(device)));
+        let (events, rx) = mpsc::channel();
+        let (commands, _) = mpsc::channel();
+        let mut core = Core::new();
+        core.status.state = SessionState::Connecting;
+        let core = Arc::new(Mutex::new(core));
+        let worker = {
+            let (core, events, mut load) = (Arc::clone(&core), events.clone(), load.clone());
+            thread::spawn(move || run_connection(&core, &events, &cfg, &mut load))
+        };
+        let stop_timeout = Duration::from_millis(1500);
+        Rig { load, session: LoadSession { core, commands, events, worker: Some(worker), stop_timeout }, _events: rx }
+    }
+
+    impl Rig {
+        fn wait(&self, state: SessionState) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.session.snapshot().state != state {
+                assert!(Instant::now() < deadline, "wanted {state}, got {:?}", self.session.snapshot());
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        fn is_on(&self) -> bool {
+            self.load.0.lock().unwrap().on
+        }
+        fn run(&self) {
+            self.wait(SessionState::Ready);
+            self.session.start_load(1.0, 3.0).unwrap();
+            self.wait(SessionState::Running);
+        }
+    }
+
+    #[test]
+    fn corrupt_frames_after_stop_do_not_toggle_the_load_back_on() {
+        // Corruption outlasts resend_after, so a timer-based resend would toggle it on again.
+        let r = rig(Device { corrupt_after_toggle: 15, ..Device::default() });
+        r.run();
+        r.session.stop_load().unwrap();
+        r.wait(SessionState::Ready);
+        assert!(!r.is_on());
+        assert_eq!(r.load.0.lock().unwrap().toggles, 1);
+    }
+
+    #[test]
+    fn lost_toggle_is_resent() {
+        let r = rig(Device { ignore_toggles: 1, ..Device::default() });
+        r.run();
+        r.session.stop_load().unwrap();
+        r.wait(SessionState::Ready);
+        assert!(!r.is_on());
+        assert_eq!(r.load.0.lock().unwrap().toggles, 2);
+    }
+
+    #[test]
+    fn stop_while_starting_ignores_stale_off_frames() {
+        let r = rig(Device { stale_off_after_start: 2, ..Device::default() });
+        r.wait(SessionState::Ready);
+        r.session.start_load(1.0, 3.0).unwrap();
+        while !r.is_on() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        r.session.stop_load().unwrap();
+        r.wait(SessionState::Ready);
+        assert!(!r.is_on());
+    }
+
+    #[test]
+    fn load_already_on_can_be_stopped() {
+        let r = rig(Device { on: true, amps: 1.0, cutoff: 3.0, ..Device::default() });
+        r.wait(SessionState::Running);
+        assert_eq!(r.session.snapshot().notice.as_deref(), Some(ALREADY_ON_NOTICE));
+        r.session.stop_load().unwrap();
+        r.wait(SessionState::Ready);
+        assert!(!r.is_on());
+    }
+
+    #[test]
+    fn disconnect_switches_off_a_load_that_was_already_on() {
+        // Straight away, possibly before the first frame has revealed that it is on.
+        let r = rig(Device { on: true, amps: 1.0, cutoff: 3.0, ..Device::default() });
+        r.session.disconnect();
+        r.wait(SessionState::Disconnected);
+        assert!(!r.load.0.lock().unwrap().disconnected_while_on);
+    }
+
+    #[test]
+    fn losing_data_while_running_switches_the_load_off() {
+        let mut r = rig(Device::default());
+        r.run();
+        r.load.0.lock().unwrap().silent = true;
+        r.wait(SessionState::Error);
+        r.session.worker.take().unwrap().join().unwrap();
+        assert!(!r.load.0.lock().unwrap().disconnected_while_on);
+        assert_eq!(r.load.0.lock().unwrap().toggles, 0);
+        assert!(r.session.snapshot().error.unwrap().contains("may still be on"));
+    }
+
+    #[test]
+    fn failed_stop_falls_back_to_the_failsafe() {
+        let mut r = rig(Device { ignore_toggles: u32::MAX, ..Device::default() });
+        r.run();
+        r.session.stop_load().unwrap();
+        r.wait(SessionState::Error);
+        r.session.worker.take().unwrap().join().unwrap();
+        assert!(!r.load.0.lock().unwrap().disconnected_while_on);
     }
 }

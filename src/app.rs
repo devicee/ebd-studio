@@ -1153,7 +1153,7 @@ impl StudioApp {
                 }
             });
             ui.add_space(6.0);
-            ui.add(egui::Label::new(label_small("Safe shutdown: the load is always switched off before disconnect or quit.", 11.0, FAINT)).wrap());
+            ui.add(egui::Label::new(label_small("Disconnect and quit switch the load off first. After an error, check the load itself.", 11.0, FAINT)).wrap());
         });
 
         if start_clicked {
